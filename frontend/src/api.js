@@ -1,8 +1,24 @@
 const API_BASE = import.meta.env.VITE_API_BASE || "";
+const TOKEN_KEY = "ordex_token";
+
+export const authStore = {
+  get: () => localStorage.getItem(TOKEN_KEY) || "",
+  set: (token) => localStorage.setItem(TOKEN_KEY, token),
+  clear: () => localStorage.removeItem(TOKEN_KEY),
+};
 
 async function request(path, options = {}) {
-  const res = await fetch(`${API_BASE}${path}`, options);
+  const token = authStore.get();
+  const headers = { ...(options.headers || {}) };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
   if (!res.ok) {
+    if (res.status === 401) {
+      authStore.clear();
+    }
     let msg = `Request failed (${res.status})`;
     try {
       const data = await res.json();
@@ -17,6 +33,22 @@ async function request(path, options = {}) {
 
 export const api = {
   health: () => request("/api/health"),
+  signup: (payload) =>
+    request("/api/auth/signup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  signin: (payload) =>
+    request("/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  signout: () => request("/api/auth/signout", { method: "POST" }),
+  me: () => request("/api/auth/me"),
+  getActivity: (search = "") =>
+    request(`/api/activity${search ? `?search=${encodeURIComponent(search)}` : ""}`),
   getCatalog: (search = "") =>
     request(`/api/catalog${search ? `?search=${encodeURIComponent(search)}` : ""}`),
   addCatalogProduct: (payload) =>
@@ -65,6 +97,6 @@ export const api = {
     request(`/api/orders/${orderId}/confirm`, { method: "POST" }),
   deleteOrder: (orderId) =>
     request(`/api/orders/${orderId}`, { method: "DELETE" }),
-  exportCsvUrl: (orderId) => `${API_BASE}/api/orders/${orderId}/export`,
+  exportCsvUrl: (orderId) =>
+    `${API_BASE}/api/orders/${orderId}/export?token=${encodeURIComponent(authStore.get())}`,
 };
-

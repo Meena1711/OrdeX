@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   Calendar,
@@ -8,19 +9,29 @@ import {
   ClipboardCheck,
   Copy,
   Download,
+  Eye,
+  EyeOff,
+  FileText,
   History,
   Home,
   Layers,
+  Lock,
+  LogOut,
+  Mail,
   Package,
   Pencil,
+  Phone,
   Plus,
   PlusCircle,
   Save,
   Send,
+  ShieldCheck,
+  Sparkles,
   Trash2,
+  User,
   Users,
 } from "lucide-react";
-import { api } from "./api";
+import { api, authStore } from "./api";
 
 const STATUS = {
   NEEDS_CLARIFICATION: ["Needs details", "warn"],
@@ -41,8 +52,17 @@ const Badge = ({ status }) => {
 };
 
 export default function App() {
+  const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authMode, setAuthMode] = useState("signin");
+  const [publicTab, setPublicTab] = useState("home");
+  const [showPass, setShowPass] = useState(false);
+  const [authForm, setAuthForm] = useState({ name: "", email: "", password: "" });
+
   const [page, setPage] = useState("home");
   const [orders, setOrders] = useState([]);
+  const [activityLogs, setActivityLogs] = useState([]);
+  const [activityQuery, setActivityQuery] = useState("");
   const [catalog, setCatalog] = useState([]);
   const [catalogQuery, setCatalogQuery] = useState("");
   const [showAddProduct, setShowAddProduct] = useState(false);
@@ -85,6 +105,9 @@ export default function App() {
     try {
       await task();
     } catch (e) {
+      if (!authStore.get()) {
+        setUser(null);
+      }
       setError(e.message);
     } finally {
       setBusy("");
@@ -94,16 +117,57 @@ export default function App() {
   const refresh = async () => {
     setOrders((await api.listOrders()).orders);
     setCustomers(await api.getCustomers());
+    setActivityLogs(await api.getActivity());
+  };
+
+  const loadWorkspace = async () => {
+    await refresh();
+    setCatalog(await api.getCatalog());
+    setRefDate((await api.health()).reference_date);
   };
 
   useEffect(() => {
-    run("Loading", async () => {
-      await refresh();
-      setCatalog(await api.getCatalog());
-      setCustomers(await api.getCustomers());
-      setRefDate((await api.health()).reference_date);
-    });
+    (async () => {
+      if (authStore.get()) {
+        try {
+          setUser(await api.me());
+          await loadWorkspace();
+        } catch {
+          authStore.clear();
+          setUser(null);
+        }
+      }
+      setAuthReady(true);
+    })();
   }, []);
+
+  const handleAuth = (e) => {
+    e.preventDefault();
+    run(authMode === "signin" ? "Signing in" : "Creating account", async () => {
+      const res =
+        authMode === "signin"
+          ? await api.signin({ email: authForm.email, password: authForm.password })
+          : await api.signup(authForm);
+      authStore.set(res.token);
+      setUser(res.user);
+      setAuthForm({ name: "", email: "", password: "" });
+      await loadWorkspace();
+    });
+  };
+
+  const handleSignout = () =>
+    run("Signing out", async () => {
+      try {
+        await api.signout();
+      } catch {
+        // ignore
+      }
+      authStore.clear();
+      setUser(null);
+      setOrder(null);
+      setOrders([]);
+      setPage("home");
+    });
 
   function go(next) {
     if (dirty && !window.confirm("Discard unsaved changes?")) return;
@@ -181,10 +245,271 @@ export default function App() {
   const count = (s) => orders.filter((o) => o.status === s).length;
   const shown = orders.filter((o) => filter === "ALL" || o.status === filter);
 
+  if (!authReady) {
+    return (
+      <div className="auth-wrap">
+        <p className="muted">Loading OrderDesk AI…</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    const scrollToSection = (id, tab) => {
+      setPublicTab(tab);
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth" });
+    };
+
+    return (
+      <div className="landing">
+        <header className="landing-nav">
+          <div className="landing-brand">
+            <span className="hex" />
+            <div>
+              OrdeX
+              <small>AN INTELLIGENT ORDER PROCESSING PLATFORM</small>
+            </div>
+          </div>
+          <div className="landing-links">
+            <button type="button" className={publicTab === "home" ? "on" : ""} onClick={() => scrollToSection("home-section", "home")}>Home</button>
+            <button type="button" className={publicTab === "about" ? "on" : ""} onClick={() => scrollToSection("about-section", "about")}>About</button>
+            <button type="button" className={publicTab === "contact" ? "on" : ""} onClick={() => scrollToSection("contact-section", "contact")}>Contact</button>
+          </div>
+        </header>
+
+        <section id="home-section" className="hero-body" style={{ minHeight: "calc(100vh - 84px)" }}>
+          <div>
+            <div className="hero-eyebrow">An Intelligent Order Processing Platform</div>
+            <h1 className="hero-title">
+              OrdeX
+              <span>Smarter Orders. Simpler Business.</span>
+            </h1>
+            <p className="hero-sub">
+              Transforming business communication into smart, catalog-verified orders — from WhatsApp messages,
+              handwritten notes, images, and PDF documents.
+            </p>
+            <div className="hero-features">
+              <span className="hero-feat"><FileText size={16} /> Multi-Format Input</span>
+              <span className="hero-feat"><Sparkles size={16} /> AI Extraction</span>
+              <span className="hero-feat"><ShieldCheck size={16} /> Catalog Validation</span>
+              <span className="hero-feat"><ClipboardCheck size={16} /> Human Review & CSV</span>
+            </div>
+          </div>
+
+          <form className="login-card" onSubmit={handleAuth}>
+            <div>
+              <h2>{authMode === "signin" ? "Welcome Back!" : "Create Account"}</h2>
+              <p className="login-sub">
+                {authMode === "signin" ? "Sign in to access your OrdeX portal." : "Register your staff account to get started."}
+              </p>
+            </div>
+
+            <div className="login-tabs">
+              <button
+                type="button"
+                className={authMode === "signin" ? "on" : ""}
+                onClick={() => {
+                  setAuthMode("signin");
+                  setError("");
+                }}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                className={authMode === "signup" ? "on" : ""}
+                onClick={() => {
+                  setAuthMode("signup");
+                  setError("");
+                }}
+              >
+                Sign Up
+              </button>
+            </div>
+
+            {error && <div className="alert" role="alert">{error}</div>}
+
+            {authMode === "signup" && (
+              <div className="input-icon">
+                <User size={16} />
+                <input
+                  required
+                  placeholder="Enter your full name"
+                  value={authForm.name}
+                  onChange={(e) => setAuthForm({ ...authForm, name: e.target.value })}
+                />
+              </div>
+            )}
+
+            <div className="input-icon">
+              <Mail size={16} />
+              <input
+                type="email"
+                required
+                placeholder="Enter your email"
+                value={authForm.email}
+                onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })}
+              />
+            </div>
+
+            <div className="input-icon">
+              <Lock size={16} />
+              <input
+                type={showPass ? "text" : "password"}
+                required
+                minLength={4}
+                placeholder="Enter your password"
+                value={authForm.password}
+                onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
+              />
+              <button type="button" className="eye-btn" onClick={() => setShowPass((v) => !v)} aria-label="Toggle password">
+                {showPass ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+
+            <button className="login-submit" disabled={!!busy}>
+              {busy ? `${busy}…` : authMode === "signin" ? "Sign In →" : "Create Account →"}
+            </button>
+
+            <div style={{ textAlign: "center", fontSize: ".85rem", color: "var(--muted)" }}>
+              {authMode === "signin" ? (
+                <>
+                  New here?{" "}
+                  <button type="button" className="link" style={{ color: "#f97316" }} onClick={() => setAuthMode("signup")}>
+                    Create an account
+                  </button>
+                </>
+              ) : (
+                <>
+                  Already registered?{" "}
+                  <button type="button" className="link" style={{ color: "#f97316" }} onClick={() => setAuthMode("signin")}>
+                    Sign in
+                  </button>
+                </>
+              )}
+            </div>
+          </form>
+        </section>
+
+        <section id="about-section" className="about-page">
+          <div className="about-card">
+            <h2>About OrderDesk AI</h2>
+            <p style={{ fontWeight: 600, color: "#ea580c" }}>Transforming Business Communication into Smart Orders</p>
+            <p>
+              OrderDesk AI is an AI-powered Smart B2B Order Intake Assistant designed to simplify and improve the way
+              businesses receive, understand, and manage customer orders.
+            </p>
+            <p>
+              In today's business environment, customers send orders through different communication channels and formats,
+              including text messages, WhatsApp conversations, images, handwritten notes, and PDF documents. Processing
+              these orders manually can be time-consuming and may lead to incorrect product entries, quantity mistakes,
+              missing information, and communication gaps.
+            </p>
+            <p>
+              OrderDesk AI aims to solve these challenges by bringing intelligent automation into the order management process.
+            </p>
+          </div>
+
+          <div className="about-card">
+            <h2>What We Do</h2>
+            <p>
+              Our platform uses Artificial Intelligence to understand unstructured customer order information and convert it
+              into clear, organized, and structured order records.
+            </p>
+            <p>
+              Customers or business employees can submit order details through text messages or upload supported documents
+              such as images and PDFs. The system extracts important information, including customer details, product names,
+              quantities, units, delivery dates, and special instructions.
+            </p>
+            <p>
+              The extracted information is then checked against the available product catalog to identify valid products,
+              incorrect units, unknown items, and missing details.
+            </p>
+          </div>
+
+          <div className="about-card">
+            <h2>How Our Platform Works</h2>
+            <div className="about-steps">
+              <div className="about-step">
+                <strong>1. Smart Order Input</strong>
+                Accepts customer orders in different formats, including text messages, images, and PDF documents.
+              </div>
+              <div className="about-step">
+                <strong>2. AI-Powered Information Extraction</strong>
+                Uses AI to understand customer messages, handle common spelling mistakes and shorthand expressions, and extract relevant order information.
+              </div>
+              <div className="about-step">
+                <strong>3. Product Catalog Validation</strong>
+                Checks extracted product names and units against the available product catalog and highlights unknown or invalid entries.
+              </div>
+              <div className="about-step">
+                <strong>4. Intelligent Clarification</strong>
+                When important information is missing or unclear, the system asks a simple clarification question instead of making assumptions.
+              </div>
+              <div className="about-step">
+                <strong>5. Order Review and Confirmation</strong>
+                Allows users to review, edit, add, or remove order items before confirming the final order.
+              </div>
+            </div>
+          </div>
+
+          <div className="about-card">
+            <h2>Why Choose OrderDesk AI?</h2>
+            <ul style={{ margin: 0, paddingLeft: 20, color: "#334155", lineHeight: 1.8 }}>
+              <li>Reduces manual order entry and repetitive work.</li>
+              <li>Minimizes errors in product and quantity information.</li>
+              <li>Supports different customer communication formats.</li>
+              <li>Helps identify missing and incorrect order details.</li>
+              <li>Makes order updates and corrections easier.</li>
+              <li>Keeps human approval as an important part of the process.</li>
+            </ul>
+          </div>
+
+          <div className="about-card">
+            <h2>Our Vision</h2>
+            <p>
+              Our vision is to make business order processing smarter, faster, and more reliable through practical AI-powered automation.
+            </p>
+            <p>
+              We believe technology should not only understand customer information but also transform that information into meaningful business actions.
+            </p>
+            <p>
+              OrderDesk AI aims to help businesses save valuable time, improve order accuracy, and focus more on building better customer relationships.
+            </p>
+            <p style={{ fontWeight: 700, color: "var(--ink)", margin: 0 }}>
+              OrderDesk AI – Smarter Orders. Simpler Business.
+            </p>
+          </div>
+        </section>
+
+        <section id="contact-section" className="about-page" style={{ marginTop: 0 }}>
+          <div className="about-card">
+            <h2>Contact Us</h2>
+            <p>Have questions about OrdeX / OrderDesk AI or need help with your order desk setup? Reach out to our team.</p>
+            <div className="about-steps" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))" }}>
+              <div className="about-step">
+                <strong><Mail size={15} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />Email</strong>
+                techtitans@gmail.com
+              </div>
+              <div className="about-step">
+                <strong><Phone size={15} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />Phone</strong>
+                +91 98765 43210
+              </div>
+            </div>
+            <div style={{ marginTop: 18 }}>
+              <button type="button" className="login-submit" onClick={() => scrollToSection("home-section", "home")}>
+                ↑ Back to Top / Sign In
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="layout">
       <aside className="sidebar">
-        <div className="logo"><span className="hex" />ORDEX</div>
+        <div className="logo"><span className="hex" />OrdeX</div>
         <nav>
           <button className={page === "home" ? "on" : ""} onClick={() => go("home")}><Home size={17} /> Home</button>
           <button className={page === "new" ? "on" : ""} onClick={() => go("new")}><PlusCircle size={17} /> New order</button>
@@ -194,8 +519,20 @@ export default function App() {
           <button className={page === "catalog" ? "on" : ""} onClick={() => go("catalog")}><Package size={17} /> Catalog</button>
           <button className={page === "customers" ? "on" : ""} onClick={() => go("customers")}><Users size={17} /> Customers</button>
           <button className={page === "history" ? "on" : ""} onClick={() => go("history")}><History size={17} /> History</button>
+          <button className={page === "activity" ? "on" : ""} onClick={() => go("activity")}><Activity size={17} /> Activity</button>
         </nav>
-        {refDate && <p className="today"><Calendar size={14} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />Order date<br />{refDate}</p>}
+
+        <div className="user-box">
+          <div className="user-name">{user.name}</div>
+          <div className="user-email">{user.email}</div>
+          <button
+            type="button"
+            className="signout-btn"
+            onClick={handleSignout}
+          >
+            <LogOut size={15} /> Sign out
+          </button>
+        </div>
       </aside>
 
       <main>
@@ -723,6 +1060,64 @@ export default function App() {
                               <Download size={15} /> Export CSV
                             </a>
                           </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
+          </>
+        )}
+
+        {page === "activity" && (
+          <>
+            <header>
+              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                <button className="btn-same" onClick={() => go("home")}><ArrowLeft size={16} /> Back</button>
+                <h1>Activity log</h1>
+              </div>
+              <input
+                className="search"
+                placeholder="Search user, action, or ID…"
+                value={activityQuery}
+                onChange={(e) => setActivityQuery(e.target.value)}
+              />
+            </header>
+            <section className="panel table-wrap">
+              {activityLogs.length === 0 ? (
+                <p className="muted" style={{ padding: "18px" }}>No activity recorded yet.</p>
+              ) : (
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Time (UTC)</th>
+                      <th>User</th>
+                      <th>Action</th>
+                      <th>Target</th>
+                      <th>Details</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activityLogs
+                      .filter((l) => {
+                        const q = activityQuery.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          (l.actor_name || "").toLowerCase().includes(q) ||
+                          (l.action || "").toLowerCase().includes(q) ||
+                          (l.target_id || "").toLowerCase().includes(q) ||
+                          (l.details || "").toLowerCase().includes(q)
+                        );
+                      })
+                      .map((l) => (
+                        <tr key={l.log_id}>
+                          <td style={{ whiteSpace: "nowrap" }}>
+                            {(l.timestamp || "").replace("T", " ").slice(0, 19)}
+                          </td>
+                          <td>{l.actor_name}</td>
+                          <td><span className="badge info">{l.action}</span></td>
+                          <td><strong>{l.target_id}</strong></td>
+                          <td className="muted">{l.details}</td>
                         </tr>
                       ))}
                   </tbody>

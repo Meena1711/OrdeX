@@ -4,7 +4,7 @@ import io
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
@@ -24,6 +24,17 @@ app = FastAPI(title="ORDEX")
 @app.exception_handler(ai.AIError)
 def ai_failed(request, error):
     return JSONResponse({"detail": str(error)}, status_code=503)
+
+
+class SignupBody(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
+class SigninBody(BaseModel):
+    email: str
+    password: str
 
 
 class ProductCreate(BaseModel):
@@ -81,16 +92,29 @@ def find(order_id):
     return order
 
 
-def recheck(order, draft, message=None):
+def current_user(
+    authorization: str = Header(default=""),
+    token: str = Query(default=""),
+):
+    raw = authorization[7:].strip() if authorization.startswith("Bearer ") else token.strip()
+    session = db.get_session(raw)
+    if not session:
+        raise HTTPException(401, "Please sign in to continue.")
+    return session
+
+
+def recheck(order, draft, actor=None, message=None, action="ORDER_EDITED"):
     """Validate a draft, auto-add new customer if unverified & unambiguous, merge into order and save."""
     catalog = db.products()
     result = validate_order(draft, catalog, db.customers())
     raw_name = (draft.get("customer_name") or "").strip()
     if raw_name and result["customer_status"] == "UNVERIFIED" and not result["customer_candidates"]:
-        db.add_customer({
+        added = db.add_customer({
             "company": raw_name,
             "preferred_language": result["detected_language"],
         })
+        if added:
+            db.log_activity(actor, "CUSTOMER_AUTO_ADDED", "Customer", added["customer_id"], f"Auto-added '{added['company']}' from order")
         result = validate_order(draft, catalog, db.customers())
     order.update(result)
     order.update(updated_at=now(), confirmed_at=None)
@@ -99,7 +123,15 @@ def recheck(order, draft, message=None):
         question = order["clarification_question"]
         if question:
             order["messages"].append({"role": "assistant", "text": question, "timestamp": now()})
-    return db.save_order(order)
+    saved = db.save_order(order)
+    db.log_activity(
+        actor,
+        action,
+        "Order",
+        saved["order_id"],
+        f"Customer: {saved.get('customer_name') or 'Not set'} | Items: {len(saved.get('items', []))} | Status: {saved['status']}",
+    )
+    return saved
 
 
 @app.get("/api/health")
@@ -111,8 +143,55 @@ def health():
     }
 
 
+@app.post("/api/auth/signup", status_code=201)
+def signup(body: SignupBody):
+    if not body.name.strip() or not body.email.strip() or len(body.password) < 4:
+        raise HTTPException(400, "Provide name, email, and a password (min 4 characters).")
+    user = db.create_user(body.name, body.email, body.password)
+    if not user:
+        raise HTTPException(409, "An account with this email already exists.")
+    token = db.create_session(user)
+    db.log_activity(user, "USER_SIGNUP", "User", user["user_id"], f"Created account ({user['email']})")
+    return {"token": token, "user": user}
+
+
+@app.post("/api/auth/signin")
+def signin(body: SigninBody):
+    user = db.authenticate_user(body.email, body.password)
+    if not user:
+        raise HTTPException(401, "Invalid email or password.")
+    token = db.create_session(user)
+    db.log_activity(user, "USER_SIGNIN", "User", user["user_id"], f"Signed in ({user['email']})")
+    return {"token": token, "user": user}
+
+
+@app.post("/api/auth/signout")
+def signout(authorization: str = Header(default=""), user=Depends(current_user)):
+    raw = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+    db.log_activity(user, "USER_SIGNOUT", "User", user["user_id"], f"Signed out ({user['email']})")
+    db.delete_session(raw)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(user=Depends(current_user)):
+    return {"user_id": user["user_id"], "name": user["name"], "email": user["email"]}
+
+
+@app.get("/api/activity")
+def activity(search: str = "", user=Depends(current_user)):
+    q = search.strip().lower()
+    logs = db.activity_logs()
+    if not q:
+        return logs
+    return [
+        l for l in logs
+        if q in " ".join([l.get("actor_name", ""), l.get("action", ""), l.get("target_id", ""), l.get("details", "")]).lower()
+    ]
+
+
 @app.get("/api/catalog")
-def catalog(search: str = ""):
+def catalog(search: str = "", user=Depends(current_user)):
     q = search.strip().lower()
     return [
         p for p in db.products()
@@ -121,7 +200,7 @@ def catalog(search: str = ""):
 
 
 @app.post("/api/catalog", status_code=201)
-def create_catalog_product(body: ProductCreate):
+def create_catalog_product(body: ProductCreate, user=Depends(current_user)):
     product = body.model_dump()
     product["sku"] = product["sku"].strip().upper()
     product["item_name"] = product["item_name"].strip()
@@ -130,32 +209,35 @@ def create_catalog_product(body: ProductCreate):
     saved = db.add_product(product)
     if not saved:
         raise HTTPException(409, f"SKU '{product['sku']}' already exists")
+    db.log_activity(user, "CATALOG_PRODUCT_ADDED", "Product", saved["sku"], saved["item_name"])
     return saved
 
 
 @app.get("/api/customers")
-def customers():
+def customers(user=Depends(current_user)):
     return db.customers()
 
 
 @app.post("/api/customers", status_code=201)
-def create_customer(body: CustomerCreate):
+def create_customer(body: CustomerCreate, user=Depends(current_user)):
     saved = db.add_customer(body.model_dump())
     if not saved:
         raise HTTPException(400, "Customer company name is required")
+    db.log_activity(user, "CUSTOMER_ADDED", "Customer", saved["customer_id"], saved["company"])
     return saved
 
 
 @app.put("/api/customers/{customer_id}")
-def update_customer_route(customer_id: str, body: CustomerCreate):
+def update_customer_route(customer_id: str, body: CustomerCreate, user=Depends(current_user)):
     updated = db.update_customer(customer_id, body.model_dump())
     if not updated:
         raise HTTPException(404, "Customer not found")
+    db.log_activity(user, "CUSTOMER_UPDATED", "Customer", updated["customer_id"], f"{updated['company']} ({updated['preferred_language']})")
     return updated
 
 
 @app.get("/api/orders")
-def list_orders():
+def list_orders(user=Depends(current_user)):
     orders = db.orders()
     count = lambda status: sum(o["status"] == status for o in orders)
     summary = {
@@ -168,12 +250,12 @@ def list_orders():
 
 
 @app.get("/api/orders/{order_id}")
-def get_order(order_id: str):
+def get_order(order_id: str, user=Depends(current_user)):
     return find(order_id)
 
 
 @app.post("/api/orders/intake")
-def intake(text: str = Form(""), language_hint: str = Form("Auto"), file: UploadFile | None = File(None)):
+def intake(text: str = Form(""), language_hint: str = Form("Auto"), file: UploadFile | None = File(None), user=Depends(current_user)):
     data = file.file.read() if file and file.filename else None
     name = file.filename if data is not None else None
     if data is not None:
@@ -193,34 +275,36 @@ def intake(text: str = Form(""), language_hint: str = Form("Auto"), file: Upload
         "source_type": "file" if name else "text", "source_filename": name,
         "extraction_mode": "gemini", "messages": [],
     }
-    return recheck(order, draft, text or f"[Uploaded {name}]")
+    return recheck(order, draft, actor=user, message=text or f"[Uploaded {name}]", action="ORDER_CREATED")
 
 
 @app.post("/api/orders/{order_id}/followup")
-def followup(order_id: str, payload: Followup):
+def followup(order_id: str, payload: Followup, user=Depends(current_user)):
     order = find(order_id)
     text = payload.text.strip()
     if not text:
         raise HTTPException(400, "Message is empty.")
-    return recheck(order, ai.apply_followup(order, text), text)
+    return recheck(order, ai.apply_followup(order, text), actor=user, message=text, action="ORDER_FOLLOWUP")
 
 
 @app.put("/api/orders/{order_id}")
-def edit_order(order_id: str, payload: OrderEdit):
-    return recheck(find(order_id), payload.model_dump())
+def edit_order(order_id: str, payload: OrderEdit, user=Depends(current_user)):
+    return recheck(find(order_id), payload.model_dump(), actor=user, action="ORDER_EDITED")
 
 
 @app.post("/api/orders/{order_id}/confirm")
-def confirm(order_id: str):
+def confirm(order_id: str, user=Depends(current_user)):
     order = find(order_id)
     if order["status"] == "NEEDS_CLARIFICATION":
         raise HTTPException(400, order["clarification_question"])
     order.update(status="CONFIRMED", confirmed_at=now(), updated_at=now())
-    return db.save_order(order)
+    saved = db.save_order(order)
+    db.log_activity(user, "ORDER_CONFIRMED", "Order", order_id, f"Confirmed for {order.get('customer_name') or 'Customer'}")
+    return saved
 
 
 @app.get("/api/orders/{order_id}/export")
-def export(order_id: str):
+def export(order_id: str, user=Depends(current_user)):
     order = find(order_id)
     if order["status"] != "CONFIRMED":
         raise HTTPException(400, "Confirm the order before exporting.")
@@ -231,12 +315,14 @@ def export(order_id: str):
     for i in order["items"]:
         writer.writerow([order_id, order["customer_name"], order["delivery_date"], order["delivery_notes"],
                          i["sku"], i["product_name"], i["quantity"], i["unit"], i["notes"]])
+    db.log_activity(user, "ORDER_EXPORTED", "Order", order_id, f"Exported CSV ({len(order['items'])} items)")
     return Response(out.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{order_id}.csv"'})
 
 
 @app.delete("/api/orders/{order_id}")
-def delete(order_id: str):
+def delete(order_id: str, user=Depends(current_user)):
     if not db.delete_order(order_id):
         raise HTTPException(404, "Order not found")
+    db.log_activity(user, "ORDER_DELETED", "Order", order_id, "Deleted order")
     return {"deleted": True}
